@@ -1,642 +1,511 @@
-/**
- * TV Provider Routes
- */
+import { Router } from "express";
+import type { KPClient } from "../services/KPClient";
+import {
+  buildTvProviderResponse,
+  decodeKey,
+  mapSeriesMetadata,
+  mapSeasonMetadata,
+  mapEpisodeMetadata,
+  mapMatchResults,
+  encodeSeriesKey,
+  encodeSeasonKey,
+  buildGuid,
+  PROVIDER_ID_TV,
+} from "../mappers/KPMapper";
+import { API_PATHS } from "../constants";
+import logger from "../utils/logger";
 
-import { Router, Request, Response } from 'express';
-import { getTVProviderResponse } from '../providers/TVProvider';
-import { MatchService, MatchRequest } from '../services/MatchService';
-import { MetadataService } from '../services/MetadataService';
-import { config } from '../config/env';
-import { API_PATHS } from '../constants';
-
-const router = Router();
-
-// Initialize services (will be reused across requests)
-let matchService: MatchService | null = null;
-let metadataService: MetadataService | null = null;
-
-function getMatchService(): MatchService {
-  if (!matchService) {
-    matchService = new MatchService(config.tmdb.apiKey);
-  }
-  return matchService;
+function extractYear(body: Record<string, unknown>): number | undefined {
+  const type = body.type as number | undefined;
+  const raw =
+    type === 3 || type === 4 ? (body.parentYear ?? body.year) : body.year;
+  return raw !== undefined ? Number(raw) : undefined;
 }
 
-function getMetadataService(): MetadataService {
-  if (!metadataService) {
-    metadataService = new MetadataService(config.tmdb.apiKey);
-  }
-  return metadataService;
+export function createTvRouter(kp: KPClient): Router {
+  const router = Router();
+
+  router.get("/", (_req, res) => res.json(buildTvProviderResponse()));
+
+  // ── Match ──────────────────────────────────────────────────────────────────
+  router.post(API_PATHS.LIBRARY_MATCHES, async (req, res) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const type = body.type as number | undefined;
+      const manual = body.manual === 1 || body.manual === "1";
+
+      logger.info(`[TV] match raw body: ${JSON.stringify(body)}`);
+
+      // ── type=2: show match ─────────────────────────────────────────────────
+      if (type === 2) {
+        const query = (body.query ?? body.title) as string | undefined;
+        const year = body.year !== undefined ? Number(body.year) : undefined;
+        if (!query)
+          return res.status(400).json({ error: "no title in request" });
+
+        logger.info(
+          `[TV] show match: query="${query}" year=${year ?? "none"} manual=${manual}`,
+        );
+
+        const searchResult = await kp.searchByKeyword(query, "TV_SERIES", year);
+        const candidates = searchResult.films.slice(0, manual ? 10 : 3);
+        const enriched = await Promise.all(
+          candidates.map((f) => kp.getFilm(f.filmId).catch(() => null)),
+        );
+        const films = enriched.filter(
+          (f): f is NonNullable<typeof f> => f !== null,
+        );
+        const metadata = mapMatchResults(films, "show", query, manual);
+
+        logger.info(`[TV] show match returning ${metadata.length} result(s)`);
+        return res.json({
+          MediaContainer: {
+            size: metadata.length,
+            offset: 0,
+            totalSize: metadata.length,
+            identifier: PROVIDER_ID_TV,
+            Metadata: metadata,
+          },
+        });
+      }
+
+      // ── type=3: season match ───────────────────────────────────────────────
+      // Plex requires season metadata in response, not show metadata.
+      // We find the show, fetch its seasons, return the specific season.
+      if (type === 3) {
+        const parentTitle = body.parentTitle as string | undefined;
+        const seasonIndex = body.index as number | undefined;
+        const year = extractYear(body);
+        if (!parentTitle)
+          return res
+            .status(400)
+            .json({ error: "no parentTitle in season request" });
+
+        logger.info(
+          `[TV] season match: show="${parentTitle}" season=${seasonIndex} year=${year ?? "none"}`,
+        );
+
+        const searchResult = await kp.searchByKeyword(
+          parentTitle,
+          "TV_SERIES",
+          year,
+        );
+        if (searchResult.films.length === 0) {
+          logger.warn(`[TV] season match: no results for "${parentTitle}"`);
+          return res.json({
+            MediaContainer: {
+              size: 0,
+              offset: 0,
+              totalSize: 0,
+              identifier: PROVIDER_ID_TV,
+              Metadata: [],
+            },
+          });
+        }
+
+        // Take best match by title, enrich with full film data
+        const topFilm = await kp
+          .getFilm(searchResult.films[0].filmId)
+          .catch(() => null);
+        if (!topFilm) {
+          return res.json({
+            MediaContainer: {
+              size: 0,
+              offset: 0,
+              totalSize: 0,
+              identifier: PROVIDER_ID_TV,
+              Metadata: [],
+            },
+          });
+        }
+
+        const seasons = await kp.getSeasons(topFilm.kinopoiskId);
+
+        // Find the requested season; fall back to season 1 if index missing
+        const targetNum = seasonIndex ?? 1;
+        const season =
+          seasons.items.find((s) => s.number === targetNum) ?? seasons.items[0];
+
+        if (!season) {
+          logger.warn(
+            `[TV] season match: season ${targetNum} not found for film ${topFilm.kinopoiskId}`,
+          );
+          return res.json({
+            MediaContainer: {
+              size: 0,
+              offset: 0,
+              totalSize: 0,
+              identifier: PROVIDER_ID_TV,
+              Metadata: [],
+            },
+          });
+        }
+
+        const seasonMeta = mapSeasonMetadata(
+          topFilm,
+          season.number,
+          season.episodes,
+        );
+        logger.info(
+          `[TV] season match returning season ${season.number} for kp-show-${topFilm.kinopoiskId}`,
+        );
+
+        return res.json({
+          MediaContainer: {
+            size: 1,
+            offset: 0,
+            totalSize: 1,
+            identifier: PROVIDER_ID_TV,
+            Metadata: [seasonMeta],
+          },
+        });
+      }
+
+      // ── type=4: episode match ──────────────────────────────────────────────
+      if (type === 4) {
+        const parentTitle = body.parentTitle as string | undefined;
+        const seasonIndex = (body.parentIndex ?? body.index) as
+          | number
+          | undefined;
+        const episodeIndex = body.index as number | undefined;
+        const year = extractYear(body);
+        if (!parentTitle)
+          return res
+            .status(400)
+            .json({ error: "no parentTitle in episode request" });
+
+        logger.info(
+          `[TV] episode match: show="${parentTitle}" S${seasonIndex}E${episodeIndex}`,
+        );
+
+        const searchResult = await kp.searchByKeyword(
+          parentTitle,
+          "TV_SERIES",
+          year,
+        );
+        if (searchResult.films.length === 0) {
+          return res.json({
+            MediaContainer: {
+              size: 0,
+              offset: 0,
+              totalSize: 0,
+              identifier: PROVIDER_ID_TV,
+              Metadata: [],
+            },
+          });
+        }
+
+        const topFilm = await kp
+          .getFilm(searchResult.films[0].filmId)
+          .catch(() => null);
+        if (!topFilm) {
+          return res.json({
+            MediaContainer: {
+              size: 0,
+              offset: 0,
+              totalSize: 0,
+              identifier: PROVIDER_ID_TV,
+              Metadata: [],
+            },
+          });
+        }
+
+        const seasons = await kp.getSeasons(topFilm.kinopoiskId);
+        const season = seasons.items.find(
+          (s) => s.number === (seasonIndex ?? 1),
+        );
+        if (!season) {
+          return res.json({
+            MediaContainer: {
+              size: 0,
+              offset: 0,
+              totalSize: 0,
+              identifier: PROVIDER_ID_TV,
+              Metadata: [],
+            },
+          });
+        }
+
+        const ep = season.episodes.find(
+          (e) => e.episodeNumber === (episodeIndex ?? 1),
+        );
+        if (!ep) {
+          return res.json({
+            MediaContainer: {
+              size: 0,
+              offset: 0,
+              totalSize: 0,
+              identifier: PROVIDER_ID_TV,
+              Metadata: [],
+            },
+          });
+        }
+
+        const epMeta = mapEpisodeMetadata(topFilm, ep);
+        logger.info(
+          `[TV] episode match returning S${season.number}E${ep.episodeNumber}`,
+        );
+
+        return res.json({
+          MediaContainer: {
+            size: 1,
+            offset: 0,
+            totalSize: 1,
+            identifier: PROVIDER_ID_TV,
+            Metadata: [epMeta],
+          },
+        });
+      }
+
+      logger.warn(`[TV] unhandled match type: ${type}`);
+      return res.status(400).json({ error: `Unsupported match type: ${type}` });
+    } catch (err) {
+      logger.error(`[TV] match error: ${err}`);
+      res.status(500).json({ error: String(err) });
+    }
+  });
+
+  // ── Metadata ───────────────────────────────────────────────────────────────
+  router.get(`${API_PATHS.LIBRARY_METADATA}/:ratingKey`, async (req, res) => {
+    const { ratingKey } = req.params;
+    try {
+      const decoded = decodeKey(ratingKey);
+      logger.info(`[TV] metadata: ${ratingKey} (type=${decoded.type})`);
+
+      if (decoded.type === "show") {
+        const [film, staff] = await Promise.all([
+          kp.getFilm(decoded.id),
+          kp.getStaff(decoded.id),
+        ]);
+        return res.json({
+          MediaContainer: {
+            size: 1,
+            offset: 0,
+            totalSize: 1,
+            identifier: PROVIDER_ID_TV,
+            Metadata: [mapSeriesMetadata(film, staff)],
+          },
+        });
+      }
+
+      if (decoded.type === "season") {
+        const [film, seasons] = await Promise.all([
+          kp.getFilm(decoded.id),
+          kp.getSeasons(decoded.id),
+        ]);
+        const s = seasons.items.find((i) => i.number === decoded.season);
+        if (!s) return res.status(404).json({ error: "Season not found" });
+        return res.json({
+          MediaContainer: {
+            size: 1,
+            offset: 0,
+            totalSize: 1,
+            identifier: PROVIDER_ID_TV,
+            Metadata: [mapSeasonMetadata(film, decoded.season, s.episodes)],
+          },
+        });
+      }
+
+      if (decoded.type === "episode") {
+        const [film, seasons] = await Promise.all([
+          kp.getFilm(decoded.id),
+          kp.getSeasons(decoded.id),
+        ]);
+        const s = seasons.items.find((i) => i.number === decoded.season);
+        if (!s) return res.status(404).json({ error: "Season not found" });
+        const ep = s.episodes.find((e) => e.episodeNumber === decoded.ep);
+        if (!ep) return res.status(404).json({ error: "Episode not found" });
+        return res.json({
+          MediaContainer: {
+            size: 1,
+            offset: 0,
+            totalSize: 1,
+            identifier: PROVIDER_ID_TV,
+            Metadata: [mapEpisodeMetadata(film, ep)],
+          },
+        });
+      }
+
+      res.status(400).json({ error: `Unexpected ratingKey: ${ratingKey}` });
+    } catch (err) {
+      logger.error(`[TV] metadata error for ${ratingKey}: ${err}`);
+      res.status(500).json({ error: String(err) });
+    }
+  });
+
+  // ── Children (/children on a show returns seasons list) ───────────────────
+  router.get(
+    `${API_PATHS.LIBRARY_METADATA}/:ratingKey/children`,
+    async (req, res) => {
+      const { ratingKey } = req.params;
+      try {
+        const decoded = decodeKey(ratingKey);
+
+        if (decoded.type === "show") {
+          logger.info(`[TV] children (seasons): ${ratingKey}`);
+          const [film, seasons] = await Promise.all([
+            kp.getFilm(decoded.id),
+            kp.getSeasons(decoded.id),
+          ]);
+          const metadata = seasons.items.map((s) =>
+            mapSeasonMetadata(film, s.number, s.episodes),
+          );
+          return res.json({
+            MediaContainer: {
+              size: metadata.length,
+              offset: 0,
+              totalSize: metadata.length,
+              identifier: PROVIDER_ID_TV,
+              Metadata: metadata,
+            },
+          });
+        }
+
+        if (decoded.type === "season") {
+          logger.info(`[TV] children (episodes): ${ratingKey}`);
+          const [film, seasons] = await Promise.all([
+            kp.getFilm(decoded.id),
+            kp.getSeasons(decoded.id),
+          ]);
+          const s = seasons.items.find((i) => i.number === decoded.season);
+          if (!s) return res.status(404).json({ error: "Season not found" });
+          const metadata = s.episodes.map((ep) => mapEpisodeMetadata(film, ep));
+          return res.json({
+            MediaContainer: {
+              size: metadata.length,
+              offset: 0,
+              totalSize: metadata.length,
+              identifier: PROVIDER_ID_TV,
+              Metadata: metadata,
+            },
+          });
+        }
+
+        res
+          .status(400)
+          .json({
+            error: `/children not supported for ratingKey type: ${ratingKey}`,
+          });
+      } catch (err) {
+        logger.error(`[TV] children error for ${ratingKey}: ${err}`);
+        res.status(500).json({ error: String(err) });
+      }
+    },
+  );
+
+  // ── Grandchildren (all episodes for a show) ───────────────────────────────
+  router.get(
+    `${API_PATHS.LIBRARY_METADATA}/:ratingKey/grandchildren`,
+    async (req, res) => {
+      const { ratingKey } = req.params;
+      try {
+        const decoded = decodeKey(ratingKey);
+        if (decoded.type !== "show") {
+          return res
+            .status(400)
+            .json({ error: `Expected show ratingKey for /grandchildren` });
+        }
+        logger.info(`[TV] grandchildren (all episodes): ${ratingKey}`);
+        const [film, seasons] = await Promise.all([
+          kp.getFilm(decoded.id),
+          kp.getSeasons(decoded.id),
+        ]);
+        const allEpisodes = seasons.items.flatMap((s) =>
+          s.episodes.map((ep) => mapEpisodeMetadata(film, ep)),
+        );
+        res.json({
+          MediaContainer: {
+            size: allEpisodes.length,
+            offset: 0,
+            totalSize: allEpisodes.length,
+            identifier: PROVIDER_ID_TV,
+            Metadata: allEpisodes,
+          },
+        });
+      } catch (err) {
+        logger.error(`[TV] grandchildren error for ${ratingKey}: ${err}`);
+        res.status(500).json({ error: String(err) });
+      }
+    },
+  );
+
+  // ── Images (/images on any item returns poster + backdrop) ───────────────
+  // Plex fetches this to populate artwork. Without it, only initials display.
+  // Format per spec: Image array with type coverPoster, background, etc.
+  router.get(
+    `${API_PATHS.LIBRARY_METADATA}/:ratingKey/images`,
+    async (req, res) => {
+      const { ratingKey } = req.params;
+      try {
+        const decoded = decodeKey(ratingKey);
+        logger.info(`[TV] images: ${ratingKey}`);
+
+        // For season/episode we need the parent show id
+        const filmId =
+          decoded.type === "show"
+            ? decoded.id
+            : decoded.type === "season"
+              ? decoded.id
+              : decoded.type === "episode"
+                ? decoded.id
+                : null;
+
+        if (filmId === null)
+          return res.status(400).json({ error: "Cannot resolve filmId" });
+
+        const film = await kp.getFilm(filmId);
+        const images: Array<{ type: string; url: string; alt: string }> = [];
+
+        if (film.posterUrl) {
+          images.push({
+            type: "coverPoster",
+            url: film.posterUrl,
+            alt: film.nameRu || film.nameEn || "",
+          });
+        }
+        if (film.coverUrl) {
+          images.push({
+            type: "background",
+            url: film.coverUrl,
+            alt: film.nameRu || film.nameEn || "",
+          });
+        } else if (film.posterUrl) {
+          // Use poster as background fallback so Plex always has something
+          images.push({
+            type: "background",
+            url: film.posterUrl,
+            alt: film.nameRu || film.nameEn || "",
+          });
+        }
+
+        res.json({
+          MediaContainer: {
+            size: images.length,
+            offset: 0,
+            totalSize: images.length,
+            identifier: PROVIDER_ID_TV,
+            Image: images,
+          },
+        });
+      } catch (err) {
+        logger.error(`[TV] images error for ${ratingKey}: ${err}`);
+        res.status(500).json({ error: String(err) });
+      }
+    },
+  );
+
+  // ── Extras (trailers etc.) — return empty, prevents 404 log noise ─────────
+  router.get(`${API_PATHS.LIBRARY_METADATA}/:ratingKey/extras`, (_req, res) => {
+    res.json({
+      MediaContainer: {
+        size: 0,
+        offset: 0,
+        totalSize: 0,
+        identifier: PROVIDER_ID_TV,
+        Metadata: [],
+      },
+    });
+  });
+
+  return router;
 }
-
-/**
- * @openapi
- * /tv:
- *   get:
- *     tags:
- *       - Provider
- *     summary: Get MediaProvider definition
- *     description: Returns the MediaProvider definition for TV shows including supported types and features
- *     responses:
- *       200:
- *         description: MediaProvider definition
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 MediaProvider:
- *                   type: object
- *                   properties:
- *                     identifier:
- *                       type: string
- *                       example: tv.plex.agents.custom.example.themoviedb.tv
- *                     title:
- *                       type: string
- *                       example: TheMovieDB Example TV Provider
- *                     version:
- *                       type: string
- *                       example: 1.0.0
- *                     Types:
- *                       type: array
- *                       items:
- *                         type: object
- *                     Feature:
- *                       type: array
- *                       items:
- *                         type: object
- */
-router.get('/', (_req: Request, res: Response) => {
-  const providerResponse = getTVProviderResponse();
-  res.json(providerResponse);
-});
-
-/**
- * @openapi
- * /tv/library/metadata/{ratingKey}/images:
- *   get:
- *     tags:
- *       - Metadata
- *     summary: Get all images for an item
- *     description: Returns all available image assets for a specific item (show, season, or episode)
- *     parameters:
- *       - in: path
- *         name: ratingKey
- *         required: true
- *         schema:
- *           type: string
- *         description: The ratingKey of the item
- *         examples:
- *           show:
- *             value: tmdb-show-15260
- *             summary: TV Show
- *           season:
- *             value: tmdb-season-15260-1
- *             summary: Season
- *           episode:
- *             value: tmdb-episode-15260-1-5
- *             summary: Episode
- *       - in: header
- *         name: X-Plex-Language
- *         schema:
- *           type: string
- *           example: en-US
- *         description: Language for metadata
- *     responses:
- *       200:
- *         description: Images response
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 MediaContainer:
- *                   type: object
- *                   properties:
- *                     offset:
- *                       type: number
- *                     totalSize:
- *                       type: number
- *                     identifier:
- *                       type: string
- *                     size:
- *                       type: number
- *                     Image:
- *                       type: array
- *                       items:
- *                         type: object
- *                         properties:
- *                           type:
- *                             type: string
- *                           url:
- *                             type: string
- *                           alt:
- *                             type: string
- *       500:
- *         description: Internal server error
- */
-router.get(`${API_PATHS.LIBRARY_METADATA}/:ratingKey/images`, async (req: Request, res: Response) => {
-  try {
-    const { ratingKey } = req.params;
-
-    // Get language from headers or query params
-    const language = (req.headers['x-plex-language'] as string) ||
-                    (req.query['X-Plex-Language'] as string) ||
-                    'en-US';
-
-    // Get images
-    const service = getMetadataService();
-    const result = await service.getImages(ratingKey, { language });
-
-    res.json(result);
-  } catch (error) {
-    console.error('Images error:', error);
-    res.status(500).json({
-      error: 'Internal server error',
-      message: error instanceof Error ? error.message : 'Unknown error',
-    });
-  }
-});
-
-/**
- * @openapi
- * /tv/library/metadata/{ratingKey}:
- *   get:
- *     tags:
- *       - Metadata
- *     summary: Get metadata by ratingKey
- *     description: Returns metadata for a specific item (show, season, or episode) by its ratingKey
- *     parameters:
- *       - in: path
- *         name: ratingKey
- *         required: true
- *         schema:
- *           type: string
- *         description: The ratingKey of the item (e.g., "tmdb-show-15260", "tmdb-season-15260-1", "tmdb-episode-15260-1-5")
- *         examples:
- *           show:
- *             value: tmdb-show-15260
- *             summary: TV Show
- *           season:
- *             value: tmdb-season-15260-1
- *             summary: Season
- *           episode:
- *             value: tmdb-episode-15260-1-5
- *             summary: Episode
- *       - in: query
- *         name: includeChildren
- *         schema:
- *           type: string
- *           enum: ['0', '1']
- *         description: Include child items (seasons for shows, episodes for seasons)
- *       - in: header
- *         name: X-Plex-Language
- *         schema:
- *           type: string
- *           example: en-US
- *         description: Language for metadata
- *       - in: header
- *         name: X-Plex-Country
- *         schema:
- *           type: string
- *           example: US
- *         description: Country for content ratings
- *     responses:
- *       200:
- *         description: Metadata response
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 MediaContainer:
- *                   type: object
- *                   properties:
- *                     offset:
- *                       type: number
- *                     totalSize:
- *                       type: number
- *                     identifier:
- *                       type: string
- *                     size:
- *                       type: number
- *                     Metadata:
- *                       type: array
- *                       items:
- *                         type: object
- *       500:
- *         description: Internal server error
- */
-router.get(`${API_PATHS.LIBRARY_METADATA}/:ratingKey`, async (req: Request, res: Response) => {
-  try {
-    const { ratingKey } = req.params;
-
-    // Get language and country from headers or query params
-    const language = (req.headers['x-plex-language'] as string) ||
-                    (req.query['X-Plex-Language'] as string) ||
-                    'en-US';
-    const country = (req.headers['x-plex-country'] as string) ||
-                   (req.query['X-Plex-Country'] as string) ||
-                   'US';
-    const includeChildren = req.query.includeChildren === '1';
-    const episodeOrder = req.query.episodeOrder as string | undefined;
-
-    // Get metadata
-    const service = getMetadataService();
-    const result = await service.getMetadata(ratingKey, {
-      language,
-      country,
-      includeChildren,
-      episodeOrder,
-    });
-
-    res.json(result);
-  } catch (error) {
-    res.status(500).json({
-      error: 'Internal server error',
-      message: error instanceof Error ? error.message : 'Unknown error',
-    });
-  }
-});
-
-/**
- * @openapi
- * /tv/library/metadata/{ratingKey}/children:
- *   get:
- *     tags:
- *       - Metadata
- *     summary: Get children of an item
- *     description: Returns child items with paging support. For shows, returns seasons. For seasons, returns episodes.
- *     parameters:
- *       - in: path
- *         name: ratingKey
- *         required: true
- *         schema:
- *           type: string
- *         description: The ratingKey of the parent item
- *         examples:
- *           show:
- *             value: tmdb-show-15260
- *             summary: TV Show (returns seasons)
- *           season:
- *             value: tmdb-season-15260-1
- *             summary: Season (returns episodes)
- *       - in: header
- *         name: X-Plex-Language
- *         schema:
- *           type: string
- *           example: en-US
- *         description: Language for metadata
- *       - in: header
- *         name: X-Plex-Country
- *         schema:
- *           type: string
- *           example: US
- *         description: Country for content ratings
- *       - in: header
- *         name: X-Plex-Container-Size
- *         schema:
- *           type: number
- *           default: 20
- *         description: Maximum number of items to return
- *       - in: header
- *         name: X-Plex-Container-Start
- *         schema:
- *           type: number
- *           default: 1
- *         description: Starting index (1-based)
- *     responses:
- *       200:
- *         description: Paged children response
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 MediaContainer:
- *                   type: object
- *                   properties:
- *                     offset:
- *                       type: number
- *                     totalSize:
- *                       type: number
- *                     identifier:
- *                       type: string
- *                     size:
- *                       type: number
- *                     Metadata:
- *                       type: array
- *                       items:
- *                         type: object
- *       500:
- *         description: Internal server error
- */
-router.get(`${API_PATHS.LIBRARY_METADATA}/:ratingKey/children`, async (req: Request, res: Response) => {
-  try {
-    const { ratingKey } = req.params;
-
-    // Get language and country from headers or query params
-    const language = (req.headers['x-plex-language'] as string) ||
-                    (req.query['X-Plex-Language'] as string) ||
-                    'en-US';
-    const country = (req.headers['x-plex-country'] as string) ||
-                   (req.query['X-Plex-Country'] as string) ||
-                   'US';
-    const episodeOrder = req.query.episodeOrder as string | undefined;
-
-    // Get paging parameters (default: size=20, start=1)
-    const containerSize = parseInt(
-      (req.headers['x-plex-container-size'] as string) ||
-      (req.query['X-Plex-Container-Size'] as string) ||
-      '20',
-      10
-    );
-    const containerStart = parseInt(
-      (req.headers['x-plex-container-start'] as string) ||
-      (req.query['X-Plex-Container-Start'] as string) ||
-      '1',
-      10
-    );
-
-    // Get children
-    const service = getMetadataService();
-    const result = await service.getChildren(
-      ratingKey,
-      { language, country, episodeOrder },
-      { containerSize, containerStart }
-    );
-
-    res.json(result);
-  } catch (error) {
-    console.error('Children error:', error);
-    res.status(500).json({
-      error: 'Internal server error',
-      message: error instanceof Error ? error.message : 'Unknown error',
-    });
-  }
-});
-
-/**
- * @openapi
- * /tv/library/metadata/{ratingKey}/grandchildren:
- *   get:
- *     tags:
- *       - Metadata
- *     summary: Get grandchildren of an item
- *     description: Returns grandchild items with paging support. For shows, returns all episodes across all seasons.
- *     parameters:
- *       - in: path
- *         name: ratingKey
- *         required: true
- *         schema:
- *           type: string
- *         description: The ratingKey of the grandparent item
- *         examples:
- *           show:
- *             value: tmdb-show-15260
- *             summary: TV Show (returns all episodes)
- *       - in: header
- *         name: X-Plex-Language
- *         schema:
- *           type: string
- *           example: en-US
- *         description: Language for metadata
- *       - in: header
- *         name: X-Plex-Country
- *         schema:
- *           type: string
- *           example: US
- *         description: Country for content ratings
- *       - in: header
- *         name: X-Plex-Container-Size
- *         schema:
- *           type: number
- *           default: 20
- *         description: Maximum number of items to return
- *       - in: header
- *         name: X-Plex-Container-Start
- *         schema:
- *           type: number
- *           default: 1
- *         description: Starting index (1-based)
- *     responses:
- *       200:
- *         description: Paged grandchildren response
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 MediaContainer:
- *                   type: object
- *                   properties:
- *                     offset:
- *                       type: number
- *                     totalSize:
- *                       type: number
- *                     identifier:
- *                       type: string
- *                     size:
- *                       type: number
- *                     Metadata:
- *                       type: array
- *                       items:
- *                         type: object
- *       500:
- *         description: Internal server error
- */
-router.get(`${API_PATHS.LIBRARY_METADATA}/:ratingKey/grandchildren`, async (req: Request, res: Response) => {
-  try {
-    const { ratingKey } = req.params;
-
-    // Get language and country from headers or query params
-    const language = (req.headers['x-plex-language'] as string) ||
-                    (req.query['X-Plex-Language'] as string) ||
-                    'en-US';
-    const country = (req.headers['x-plex-country'] as string) ||
-                   (req.query['X-Plex-Country'] as string) ||
-                   'US';
-
-    // Get paging parameters (default: size=20, start=1)
-    const containerSize = parseInt(
-      (req.headers['x-plex-container-size'] as string) ||
-      (req.query['X-Plex-Container-Size'] as string) ||
-      '20',
-      10
-    );
-    const containerStart = parseInt(
-      (req.headers['x-plex-container-start'] as string) ||
-      (req.query['X-Plex-Container-Start'] as string) ||
-      '1',
-      10
-    );
-
-    // Get grandchildren
-    const service = getMetadataService();
-    const result = await service.getGrandchildren(
-      ratingKey,
-      { language, country },
-      { containerSize, containerStart }
-    );
-
-    res.json(result);
-  } catch (error) {
-    console.error('Grandchildren error:', error);
-    res.status(500).json({
-      error: 'Internal server error',
-      message: error instanceof Error ? error.message : 'Unknown error',
-    });
-  }
-});
-
-/**
- * @openapi
- * /tv/library/metadata/matches:
- *   post:
- *     tags:
- *       - Match
- *     summary: Match content
- *     description: Search for TV shows, seasons, or episodes based on provided hints
- *     parameters:
- *       - in: header
- *         name: X-Plex-Language
- *         schema:
- *           type: string
- *           example: en-US
- *         description: Language for metadata
- *       - in: header
- *         name: X-Plex-Country
- *         schema:
- *           type: string
- *           example: US
- *         description: Country for content ratings
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             type: object
- *             required:
- *               - type
- *             properties:
- *               type:
- *                 type: number
- *                 description: Metadata type (2=show, 3=season, 4=episode)
- *                 enum: [2, 3, 4]
- *               title:
- *                 type: string
- *                 description: Title of the show (for type 2)
- *               parentTitle:
- *                 type: string
- *                 description: Title of the show (for type 3 - season)
- *               grandparentTitle:
- *                 type: string
- *                 description: Title of the show (for type 4 - episode)
- *               year:
- *                 type: number
- *                 description: Year of first air date
- *               guid:
- *                 type: string
- *                 description: External ID (e.g., "tvdb://12345", "imdb://tt1234567")
- *               index:
- *                 type: number
- *                 description: Season number (for type 3) or episode number (for type 4)
- *               parentIndex:
- *                 type: number
- *                 description: Season number (for type 4 - episode)
- *               manual:
- *                 type: number
- *                 description: Manual search mode (0 or 1) - returns multiple results if 1
- *                 enum: [0, 1]
- *               includeChildren:
- *                 type: number
- *                 description: Include child items (0 or 1)
- *                 enum: [0, 1]
- *               includeAdult:
- *                 type: number
- *                 description: Include adult content (0 or 1)
- *                 enum: [0, 1]
- *           examples:
- *             matchShow:
- *               summary: Match TV Show by title
- *               value:
- *                 type: 2
- *                 title: Adventure Time
- *                 year: 2010
- *             matchByExternalId:
- *               summary: Match by external ID
- *               value:
- *                 type: 2
- *                 guid: tvdb://152831
- *             matchSeason:
- *               summary: Match Season
- *               value:
- *                 type: 3
- *                 parentTitle: Adventure Time
- *                 index: 1
- *             matchEpisode:
- *               summary: Match Episode
- *               value:
- *                 type: 4
- *                 grandparentTitle: Adventure Time
- *                 parentIndex: 1
- *                 index: 5
- *             manualSearch:
- *               summary: Manual search (multiple results)
- *               value:
- *                 type: 2
- *                 title: Star
- *                 manual: 1
- *     responses:
- *       200:
- *         description: Match results
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 MediaContainer:
- *                   type: object
- *                   properties:
- *                     offset:
- *                       type: number
- *                     totalSize:
- *                       type: number
- *                     identifier:
- *                       type: string
- *                     size:
- *                       type: number
- *                     Metadata:
- *                       type: array
- *                       items:
- *                         type: object
- *       500:
- *         description: Internal server error
- */
-router.post(API_PATHS.LIBRARY_MATCHES, async (req: Request, res: Response) => {
-  try {
-    const matchRequest: MatchRequest = req.body;
-
-    // Get language and country from headers or query params
-    const language = (req.headers['x-plex-language'] as string) ||
-                    (req.query['X-Plex-Language'] as string) ||
-                    'en-US';
-    const country = (req.headers['x-plex-country'] as string) ||
-                   (req.query['X-Plex-Country'] as string) ||
-                   'US';
-
-    // Perform the match
-    const service = getMatchService();
-    const result = await service.match(matchRequest, { language, country });
-
-    res.json(result);
-  } catch (error) {
-    console.error('Match error:', error);
-    res.status(500).json({
-      error: 'Internal server error',
-      message: error instanceof Error ? error.message : 'Unknown error',
-    });
-  }
-});
-
-export default router;

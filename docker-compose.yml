@@ -1,0 +1,22 @@
+services:
+  kinopoisk-provider:
+    container_name: kinopoisk-provider
+    image: kinopoisk-provider:latest
+    restart: unless-stopped
+    ports:
+      - "3100:3000"
+    depends_on:
+      - redis
+    env_file:
+      - .env
+
+  redis:
+    container_name: kp-redis
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+
+volumes:
+  redis_data:

@@ -4,77 +4,177 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is a TypeScript-based Node.js project for creating a Plex-compatible Custom Metadata Provider using TheMovieDB (TMDB) as the data source. The provider implements the Plex Media Provider API specification to deliver metadata for movies, TV shows, seasons, and episodes.
+This is a TypeScript-based Node.js project implementing a Plex Custom Metadata Provider that sources Russian-language metadata from [kinopoiskapiunofficial.tech](https://kinopoiskapiunofficial.tech) (Kinopoisk unofficial API). The provider delivers Cyrillic titles, descriptions, posters, cast, genres, and ratings for movies, TV shows, seasons, and episodes stored in a Plex library.
+
+Runs as an HTTP server in Docker. Plex reaches it via the Custom Metadata Providers API (Plex Media Server 1.43+, Plex Pass required).
 
 ## Architecture
 
 ### Plex Media Provider System
 
-This project implements three core object models that work together:
+The provider implements two separate endpoints — one for movie libraries, one for TV libraries:
 
-1. **MediaProvider** (`docs/MediaProvider.md`): The root object that defines the provider's capabilities, supported metadata types (movies, shows, seasons, episodes), and available features (metadata retrieval, matching, collections).
+- `GET /movie` — registers the movie provider with Plex (`type: 1`)
+- `GET /tv` — registers the TV provider with Plex (`type: 2, 3, 4`)
 
-2. **Metadata** (`docs/Metadata.md`): Complex JSON response schema for individual content items. Each metadata type (movie/show/season/episode) has:
-   - Core attributes (ratingKey, guid, type, title, etc.)
-   - Type-specific attributes (e.g., seasons/episodes have parent references)
-   - Optional arrays (Image, Genre, Role, Director, Rating, etc.)
-   - Hierarchical relationships via `Children` object for TV shows/seasons
+Each endpoint returns a `MediaProvider` registration object. Plex calls this on startup and when the provider is added in Settings → Agents.
 
-3. **API Endpoints** (`docs/API Endpoints.md`): Defines three features:
-   - **Metadata Feature**: GET endpoint to retrieve full metadata by ratingKey
-   - **Match Feature**: POST endpoint to find matches based on contextual hints (title, year, filename, etc.)
-   - **Collection Feature**: GET endpoint for retrieving collection metadata
+### Core modules
+
+**`src/models/MediaProvider.ts`** — TypeScript types for the MediaProvider registration response. Defines `MetadataType` enum (MOVIE=1, SHOW=2, SEASON=3, EPISODE=4), `FeatureType` enum, and `MediaProviderResponse` shape.
+
+**`src/models/Metadata.ts`** — TypeScript interfaces for Plex metadata items: `MovieMetadata`, `ShowMetadata`, `SeasonMetadata`, `EpisodeMetadata`, `MediaContainer`, `Image`, `Genre`, `Guid`, `Person`, `Rating`, `Network`, `SeasonType`.
+
+**`src/mappers/KPMapper.ts`** — All mapping logic. Transforms KP API responses to Plex-compatible metadata. Key exports:
+
+- `buildMovieProviderResponse()` / `buildTvProviderResponse()` — provider registration objects
+- `mapMovieMetadata(film)` — maps `KpFilm` to `MovieMetadata`
+- `mapSeriesMetadata(film)` — maps `KpFilm` (TV) to `ShowMetadata`
+- `mapSeasonMetadata(season, seriesId, ...)` — maps season to `SeasonMetadata`
+- `mapEpisodeMetadata(ep, ...)` — maps episode to `EpisodeMetadata`
+- `mapSearchResults(films, query, manual)` — maps search results to match response
+- `encodeMovieKey(id)` / `encodeSeriesKey(id)` / `encodeSeasonKey(id, s)` / `encodeEpKey(id, s, e)` — ratingKey construction
+- `decodeKey(rk)` — parses ratingKey back to `{ type, id, season?, episode? }`
+
+**`src/services/KPClient.ts`** — HTTP client for kinopoiskapiunofficial.tech. Uses ioredis for caching and quota tracking. Constructor: `new KPClient(redis: Redis, apiKeys: string[])`. Key methods:
+
+- `searchByKeyword(keyword, type?, year?)` — client-side type/year filtering (KP API v2.1 only accepts keyword+page)
+- `getFilmById(id)` / `getSeasons(id)` / `getStaff(id)` — data fetch with Redis cache
+- `acquireKey()` — round-robin key rotation; marks exhausted keys on 402
+
+**`src/routes/tvRoutes.ts`** — TV route handlers. Match endpoint splits on `type`: 2=show, 3=season, 4=episode. Routes: `GET /`, `POST /library/metadata/matches`, `GET /library/metadata/:ratingKey`, `GET /library/metadata/:ratingKey/children`, `GET /library/metadata/:ratingKey/grandchildren`, `GET /library/metadata/:ratingKey/images`, `GET /library/metadata/:ratingKey/extras`.
+
+**`src/routes/movieRoutes.ts`** — Movie route handlers. Routes: `GET /`, `POST /library/metadata/matches`, `GET /library/metadata/:ratingKey`, `GET /library/metadata/:ratingKey/images`, `GET /library/metadata/:ratingKey/extras`.
+
+**`src/app.ts`** — `createApp(kp: KPClient)` factory. Mounts `/movie` and `/tv` sub-routers, `/health`, `/quota`.
+
+**`src/server.ts`** — Redis + KPClient init before `createApp(kp)` call. Reads config from `src/config/env.ts`.
+
+**`src/config/env.ts`** — Parses and validates env vars. Exports typed `config` object.
 
 ### GUID System
 
-All metadata items use a custom GUID format: `{scheme}://{metadataType}/{ratingKey}`
+GUIDs are built inline in KPMapper (not via utility functions):
 
-- Scheme must use prefix: `tv.plex.agents.custom.` followed by unique identifier
-- Example: `tv.plex.agents.custom.johnz.tmdb://movie/tmdb-movie-19934`
-- ratingKey uses only: `[a-zA-Z0-9_-]`
+```
+kp://{kinopoiskId}                          (movie or show)
+kp://{kinopoiskId}/season/{s}               (season)
+kp://{kinopoiskId}/season/{s}/ep/{e}        (episode)
+```
 
-### Key Integration Points
+ratingKey uses only `[a-zA-Z0-9_-]`.
 
-- **External IDs**: Metadata should include `Guid` array with mappings to imdb, tmdb, tvdb for cross-provider compatibility
-- **Localization**: Support `X-Plex-Language` and `X-Plex-Country` headers for region-specific content
-- **TV Show Hierarchies**: Shows → Seasons → Episodes require proper parent/grandparent relationships with corresponding ratingKeys and GUIDs
-- **Children Objects**: TV Shows and Seasons must support `includeChildren=1` parameter to return child metadata arrays
-- **Episode Ordering**: Optional `episodeOrder` parameter for alternative season orderings (DVD, Airing, Absolute)
+Provider identifiers (registered with Plex):
 
-## Development Plan
+- Movies: `tv.plex.agents.custom.kinopoisk.movie`
+- TV: `tv.plex.agents.custom.kinopoisk.tv`
 
-Based on `checklist.txt`, the implementation follows this sequence:
+### Redis caching
 
-1. Define MediaProvider model matching specification in `docs/MediaProvider.md`
-2. Write unit tests for MediaProvider model
-3. Define MetadataItem model matching specification in `docs/Metadata.md`
-4. Write unit tests for Metadata model (all types: movie, show, season, episode)
-5. Implement HTTP API endpoints for the three features
-6. Create OpenAPI documentation from the markdown specs
-7. Define '/library/metadata/:ratingKey/images` endpoint defined in docs/API Endpoints.md (Image endpoint (Recommended))
-8. Define '/children' and '/grandchildren' Metadata endpoints defined in docs/API Endpoints.md (Children and Grandchildren Requests)
-9. Implement TMDB "Episode Groups" which should be returned as "SeasonType" objects (defined in `docs/Metadata.md`) in TV Show Metadata.
-10. Respect the `episodeOrder` query param for endpoints where Season objects are returned to return the correct ordering defined by the SeasonType/Episode Group.
-11. Allow matching episodes by `date` param when `index` and `parentIndex` are no supplied (defined in `docs/API Endpoints.md`)
-12. Log each request that is made to the TMDB API to the console, add an env variable to disable logging (enabled by default)
-13. Log incoming requests to the console.
+| Key                                 | Type                          | TTL     |
+| ----------------------------------- | ----------------------------- | ------- |
+| `kp:quota:{apiKey}`                 | Hash (`remaining`, `resetAt`) | none    |
+| `kp:film:{id}`                      | JSON KpFilm                   | 30 days |
+| `kp:search:{type}:{keyword}:{year}` | JSON KpSearchResult           | 7 days  |
+| `kp:seasons:{id}`                   | JSON KpSeasonsResult          | 7 days  |
+| `kp:staff:{id}`                     | JSON KpStaffMember[]          | 30 days |
+
+### Network topology
+
+Plex runs as a native DSM package. The provider runs in Docker. Plex must use the Docker bridge gateway IP (`172.17.0.1`) to reach the container — not `localhost`. Confirm with: `ip addr show docker0 | grep inet`.
+
+Confirm which port Plex linstens on (default **32400**).
+
+## Environment Variables
+
+| Variable      | Required | Default                  | Description                                                               |
+| ------------- | -------- | ------------------------ | ------------------------------------------------------------------------- |
+| `KP_API_KEYS` | Yes      | —                        | Comma-separated API keys (1–4). Free tier: 500 req/key/24h                |
+| `REDIS_URL`   | No       | `redis://localhost:6379` | Redis connection URL                                                      |
+| `PORT`        | No       | `3000`                   | HTTP server port inside container                                         |
+| `LOG_LEVEL`   | No       | `info`                   | Winston log level. Use `warn` in production to suppress per-request noise |
 
 ## Data Source
 
-The provider fetches metadata from TheMovieDB.org API using Axios for HTTP requests. Key considerations:
+API: kinopoiskapiunofficial.tech  
+Docs: https://kinopoiskapiunofficial.tech/documentation
 
-- Map TMDB data structures to Plex-compatible Metadata format
-- Handle image assets (TMDB provides base URLs + paths)
-- Transform TMDB ratings to Plex Rating array format
-- Map TMDB genre IDs to genre names
-- Handle cast/crew data mapping to Role/Director/Writer/Producer arrays
+Key API endpoints used:
 
-## Testing Strategy
+- `GET /api/v2.1/films/search-by-keyword?keyword={q}&page={n}` — search (no type/year params; filtering is client-side in KPClient)
+- `GET /api/v2.2/films/{id}` — full film details
+- `GET /api/v2.2/films/{id}/seasons` — TV seasons and episodes
+- `GET /api/v2.1/films/{id}/staff` — cast and crew
 
-Unit tests must validate:
-- MediaProvider schema compliance (identifier, Features array, Types array)
-- Metadata schema compliance for each type with all required fields
-- Type-specific attributes (e.g., parentGuid for seasons, grandparentGuid for episodes)
-- GUID format validation
-- Children object structure for hierarchical types
-- Optional array structures (Image, Genre, Rating, etc.)
+Rate limit: 500 requests per key per 24h window. 402 response signals exhaustion. KPClient auto-rotates to next key on 402.
+
+## Testing
+
+### Test files
+
+| File                       | Type                               | Status                                                                             |
+| -------------------------- | ---------------------------------- | ---------------------------------------------------------------------------------- |
+| `test/KPMapper.test.ts`    | Unit — KP mapper                   | Keep — 51 tests, all passing                                                       |
+| `test/metadata.test.ts`    | Unit — TypeScript model interfaces | Keep — tests shared Plex spec models                                               |
+| `test/guid.test.ts`        | Unit — TMDB guid utilities         | **Remove** — tests functions KPMapper does not use (GUIDs are built inline)        |
+| `test/TMDBMapper.test.ts`  | Unit — TMDB mapper                 | **Remove** — src/mappers/TMDBMapper does not exist                                 |
+| `test/TVProvider.test.ts`  | Unit — TMDB TV provider            | **Remove** — src/providers/TVProvider does not exist                               |
+| `test/matchRoutes.test.ts` | Integration — TMDB API             | **Remove** — requires TMDB_API_KEY, tests Adventure Time/Breaking Bad against TMDB |
+| `test/tvRoutes.test.ts`    | Integration — TMDB routes          | **Remove** — imports TV_PROVIDER_IDENTIFIER from non-existent module               |
+
+### Run tests
+
+```bash
+# All passing tests
+npx jest KPMapper --no-coverage
+npx jest metadata --no-coverage
+
+# Both together
+npx jest --testPathPattern="KPMapper|metadata" --no-coverage
+```
+
+### What KPMapper.test.ts covers
+
+- Provider identifier format (`tv.plex.agents.custom.kinopoisk.*`)
+- GUID format (`{scheme}://{type}/{ratingKey}`)
+- `/children` appended to show and season keys
+- Match response returns `Metadata` array (not `SearchResult`)
+- `ratingKey` charset validation
+- `decodeKey` round-trip correctness
+- Title scoring for match ranking
+
+## Deployment
+
+Full deployment guide: `docs/kinopoisk-deployment-ops.docx`
+
+### Quick reference
+
+```bash
+# Windows build and export
+npm run build
+docker build -t kinopoisk-provider:latest .
+docker save kinopoisk-provider:latest -o kinopoisk-provider.tar
+scp -O -P 22 kinopoisk-provider.tar user@diskstation:/volume1/docker/kinopoisk-provider/
+
+# NAS redeploy (alias)
+kp-redeploy
+# expands to: docker load < kinopoisk-provider.tar && docker compose down && docker compose up -d
+
+# Log management
+# In .env: LOG_LEVEL=warn  (no rebuild needed, restart only)
+sudo docker compose -f /volume1/docker/kinopoisk-provider/docker-compose.yml restart kinopoisk-provider
+```
+
+### Plex registration
+
+1. Plex Web UI → Settings → Agents → Add Provider → `http://172.17.0.1:3100/movie`
+2. Add Provider → `http://172.17.0.1:3100/tv`
+3. When creating a library: Advanced tab → **Agent** dropdown (below Scanner, separate control) → select Кинопоиск (Фильмы) or Кинопоиск (Сериалы)
+4. If agent not visible in dropdown: restart Plex via DSM Package Center, then delete and recreate the library
+
+### Folder structure Plex expects
+
+```
+TV:    Show Name (YEAR)/Season 01/Show Name - S01E01.mkv
+Movie: Movie Name (YEAR)/Movie Name (YEAR).mkv
+```

@@ -1,0 +1,158 @@
+### ── PROVIDER REGISTRATION ─────────────────────────────────────────────────
+
+### TV provider definition
+GET http://localhost:3100/tv
+
+###
+
+### Movie provider definition
+GET http://localhost:3100/movie
+
+###
+
+### ── QUOTA ───────────────────────────────────────────────────────────────────
+
+### All 4 key quota states
+GET http://localhost:3100/quota
+
+###
+
+### ── HEALTH ──────────────────────────────────────────────────────────────────
+
+### Health check
+GET http://localhost:3100/health
+
+###
+
+### ── TV MATCH (search) ───────────────────────────────────────────────────────
+### Body field is "query", not "title"
+
+### Чернобыль (Chernobyl HBO miniseries, 2019)
+POST http://localhost:3100/tv/library/metadata/matches
+Content-Type: application/json
+
+{
+  "query": "Чернобыль",
+  "year": 2019
+}
+
+###
+
+### Бригада (Brigada, 2002)
+POST http://localhost:3100/tv/library/metadata/matches
+Content-Type: application/json
+
+{
+  "query": "Бригада",
+  "year": 2002
+}
+
+###
+
+### Transliterated search — Brigada
+POST http://localhost:3100/tv/library/metadata/matches
+Content-Type: application/json
+
+{
+  "query": "Brigada"
+}
+
+###
+
+### Breaking Bad (on KP by English title)
+POST http://localhost:3100/tv/library/metadata/matches
+Content-Type: application/json
+
+{
+  "query": "Breaking Bad",
+  "year": 2008
+}
+
+###
+
+### ── MOVIE MATCH (search) ─────────────────────────────────────────────────────
+
+### Брат (1997)
+POST http://localhost:3100/movie/library/metadata/matches
+Content-Type: application/json
+
+{
+  "query": "Брат",
+  "year": 1997
+}
+
+###
+
+### Начало / Inception (2010)
+POST http://localhost:3100/movie/library/metadata/matches
+Content-Type: application/json
+
+{
+  "query": "Начало",
+  "year": 2010
+}
+
+###
+
+### Сталкер (Tarkovsky, 1979)
+POST http://localhost:3100/movie/library/metadata/matches
+Content-Type: application/json
+
+{
+  "query": "Сталкер",
+  "year": 1979
+}
+
+###
+
+### ── TV METADATA by ratingKey ─────────────────────────────────────────────────
+### ratingKey format: kp-show-{kinopoiskId}
+### Substitute the kinopoiskId from a /matches response above.
+### Example below uses Чернобыль (KP id 1263263)
+
+### TV series root — Чернобыль
+GET http://localhost:3100/tv/library/metadata/kp-show-1263263
+
+###
+
+### Season 1 — Чернобыль
+GET http://localhost:3100/tv/library/metadata/kp-season-1263263-1
+
+###
+
+### Episode S01E01 — Чернобыль
+GET http://localhost:3100/tv/library/metadata/kp-ep-1263263-1-1
+
+###
+
+### TV series root — Бригада (KP id 43318)
+GET http://localhost:3100/tv/library/metadata/kp-show-43318
+
+###
+
+### ── MOVIE METADATA by ratingKey ──────────────────────────────────────────────
+### ratingKey format: kp-movie-{kinopoiskId}
+### Substitute the kinopoiskId from a /matches response above.
+### Example below uses Брат (KP id 447301)
+
+### Брат
+GET http://localhost:3100/movie/library/metadata/kp-movie-447301
+
+###
+
+### ── ERROR CASES ──────────────────────────────────────────────────────────────
+
+### Invalid ratingKey format — expect 500 with decodeKey error
+GET http://localhost:3100/tv/library/metadata/invalid-key
+
+###
+
+### Movie ratingKey sent to TV route — expect 400 type mismatch
+GET http://localhost:3100/tv/library/metadata/kp-movie-447301
+
+###
+
+### TV ratingKey sent to movie route — expect 400 type mismatch
+GET http://localhost:3100/movie/library/metadata/kp-show-1263263
+
+###
