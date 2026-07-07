@@ -149,9 +149,10 @@ Full deployment guide: `docs/kinopoisk-deployment-ops.docx`
 
 ### Quick reference
 
+Docker runs as Docker CE inside WSL2 Ubuntu (no Docker Desktop, no Windows-side daemon) — run the `docker`/`docker save` commands below from inside the WSL2 Ubuntu shell, not from PowerShell/cmd. `npm run build` is optional here since the Dockerfile already runs it inside the image build (`RUN npm run build`); run it standalone only if you want a local typecheck/test pass before building.
+
 ```bash
-# Windows build and export
-npm run build
+# From the WSL2 Ubuntu shell (repo checked out under /mnt/d/... or natively in WSL)
 docker build -t kinopoisk-provider:latest .
 docker save kinopoisk-provider:latest -o kinopoisk-provider.tar
 scp -O -P 22 kinopoisk-provider.tar user@diskstation:/volume1/docker/kinopoisk-provider/
@@ -164,6 +165,8 @@ kp-redeploy
 # In .env: LOG_LEVEL=warn  (no rebuild needed, restart only)
 sudo docker compose -f /volume1/docker/kinopoisk-provider/docker-compose.yml restart kinopoisk-provider
 ```
+
+If the repo lives on `D:\` and is accessed from WSL as `/mnt/d/...`, builds work but pay a 9p filesystem overhead; for faster builds, keep a native WSL-filesystem checkout instead (`~/projects/...`).
 
 ### Plex registration
 
