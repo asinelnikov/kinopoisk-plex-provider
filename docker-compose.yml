@@ -1,3 +1,5 @@
+name: kinopoisk-provider
+
 services:
   kinopoisk-provider:
     container_name: kinopoisk-provider
